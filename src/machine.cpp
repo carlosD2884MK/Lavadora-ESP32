@@ -24,6 +24,9 @@ WashingMachine::WashingMachine()
     , _spinningDrainStage(false)
     , _agitCount(0)
     , _refillingLevel(false)
+    , _manual(false)
+    , _skipWater(false)
+    , _drainAtEnd(true)
 {
     for (uint8_t i = 0; i < static_cast<uint8_t>(WashMode::MODE_COUNT); i++) {
         params[i] = DEFAULT_PARAMS[i];
@@ -348,6 +351,11 @@ const char* WashingMachine::phaseLabelOf(CyclePhase phase) const {
 
 // ── Transiciones internas ─────────────────────────────────────────────────
 void WashingMachine::enterPhase(CyclePhase p) {
+    // Manual sin agua: se omite el llenado y se agita directamente
+    if (_manual && _skipWater) {
+        if (p == CyclePhase::FILLING_WASH)  p = CyclePhase::WASHING;
+        if (p == CyclePhase::FILLING_RINSE) p = CyclePhase::RINSING;
+    }
     _phase      = p;
     _phaseStart = millis();
     _refillingLevel = false;
@@ -546,7 +554,7 @@ void WashingMachine::updateAgitating() {
     uint32_t now         = millis();
 
     // Validar nivel de agua: si se pierde, detener motor y rellenar
-    bool isFull = (digitalRead(Pinout::SENSOR_NIVEL) == LOW);
+    bool isFull = (_manual && _skipWater) || (digitalRead(Pinout::SENSOR_NIVEL) == LOW);
     if (!isFull) {
         _levelReachedAt = 0;
         if (_levelLostAt == 0) {
@@ -603,12 +611,22 @@ void WashingMachine::updateAgitating() {
     if (now - _phaseStart >= phaseTotal) {
         motorStop();
         if (isWash) {
-            enterPhase(_cycle == CycleConfig::FULL ? CyclePhase::DRAINING_RINSE : CyclePhase::IDLE);
+            if (_cycle == CycleConfig::FULL) {
+                enterPhase(CyclePhase::DRAINING_RINSE);
+            } else if (_manual && _drainAtEnd) {
+                enterPhase(CyclePhase::DRAINING_WASH);
+            } else {
+                enterPhase(CyclePhase::IDLE);
+            }
         } else {
             // Incrementar contador de enjuagues al terminar cada RINSING
             if (_rinseCount < 2) {
                 _rinseCount++;
-                enterPhase(CyclePhase::DRAINING_RINSE);
+                if (_manual && !_drainAtEnd && _rinseCount == 2) {
+                    enterPhase(CyclePhase::IDLE);
+                } else {
+                    enterPhase(CyclePhase::DRAINING_RINSE);
+                }
             } else if (_cycle == CycleConfig::FULL || _cycle == CycleConfig::RINSE_SPIN) {
                 enterPhase(CyclePhase::SPINNING);
             } else {

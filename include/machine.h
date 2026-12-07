@@ -45,6 +45,12 @@ public:
     // Control
     bool start(CycleConfig cycle, WashMode mode);  // false si ya está corriendo
     void setWaterMode(WaterFillMode mode) { _waterMode = mode; }
+    // Manual: una sola operación por ciclo; skipWater omite llenado; drainAtEnd desagua al terminar
+    void setManualOptions(bool manual, bool skipWater, bool drainAtEnd) {
+        _manual = manual;
+        _skipWater = skipWater;
+        _drainAtEnd = drainAtEnd;
+    }
     void pause();
     void resume();
     void cancel();
@@ -54,6 +60,9 @@ public:
     WashMode    mode()           const { return _mode; }
     WaterFillMode waterMode()    const { return _waterMode; }
     CycleConfig cycle()          const { return _cycle; }
+    bool        manual()         const { return _manual; }
+    bool        skipWater()      const { return _skipWater; }
+    bool        drainAtEnd()     const { return _drainAtEnd; }
     ErrorCode   error()          const { return _error; }
     const char* errorLabel()     const;
     MotorPhase  motorPhase()     const { return _motorPhase; }
@@ -96,6 +105,9 @@ private:
     bool     _spinningDrainStage; // true mientras centrifugado esta en pre-desagüe
     int      _agitCount;    // ciclos A/B completados en la fase de agitación
     bool     _refillingLevel;
+    bool     _manual;
+    bool     _skipWater;
+    bool     _drainAtEnd;
 
     // Internos
     void       enterPhase(CyclePhase p);

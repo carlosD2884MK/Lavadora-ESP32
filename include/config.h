@@ -13,6 +13,7 @@ enum class WashMode : uint8_t {
     NORMAL = 1,   // Normal
     STRONG = 2,   // Fuerte
     XSTRONG = 3,  // Muy fuerte
+    MANUAL  = 4,  // Manual (solo con la pestaña Manual; debe ir después de los automáticos)
     MODE_COUNT
 };
 
@@ -54,11 +55,12 @@ struct WashParams {
 // 5) fillTimeout_ms   -> timeout de llenado
 // 6) fillEstimate_ms  -> tiempo estimado de llenado
 
-static const WashParams DEFAULT_PARAMS[4] = {
+static const WashParams DEFAULT_PARAMS[static_cast<uint8_t>(WashMode::MODE_COUNT)] = {
     /* SOFT    */   { 300000, 180000, 180000, 30000, 1200000, 900000 },
     /* NORMAL  */   { 480000, 180000, 300000, 30000, 1200000, 900000 },
     /* STRONG  */   { 600000, 180000, 300000, 30000, 1500000, 1200000 },
     /* XSTRONG */   { 720000, 180000, 300000, 30000, 1500000, 1200000 },
+    /* MANUAL  */   { 480000, 180000, 300000, 30000, 1200000, 900000 },
 };
 
 // ── Etiquetas ─────────────────────────────────────────────────────────────
@@ -68,6 +70,7 @@ inline const char* modeLabel(WashMode m) {
         case WashMode::NORMAL:  return "Normal";
         case WashMode::STRONG:  return "Fuerte";
         case WashMode::XSTRONG: return "Muy Fuerte";
+        case WashMode::MANUAL:  return "Manual";
         default:                return "?";
     }
 }

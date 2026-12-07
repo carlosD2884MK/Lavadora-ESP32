@@ -144,6 +144,37 @@ El modo controla la **intensidad de agitación** (tiempo de pulso, pausa y durac
 | 1 | **Caliente** | OFF | ON |
 | 2 | **Ambas** | ON | ON |
 
+### 3.4 Tipo de lavadora: Automática y Manual
+
+La web tiene una página para cada tipo, seleccionables con las pestañas **Manual** y **Automática** en la parte superior:
+
+- `/manual`: modo manual. Muestra solo lo necesario para la operación elegida.
+- `/auto`: modo automático. Muestra todos los ciclos y tiempos.
+- `/` abre la última página usada.
+
+Al abrir una página, la lavadora guarda ese tipo (queda recordado tras reiniciar). Solo puede cambiarse cuando la lavadora está en reposo.
+
+- **Automática** (por defecto): ciclos completos según el modo y la temperatura elegidos (sección 3.1).
+- **Manual**: se ejecuta **una sola operación a la vez**. Los ciclos disponibles son:
+  - **Solo Lavado** (`WASH_ONLY`)
+  - **Solo Enjuague** (`RINSE_ONLY`)
+  - **Solo Centrifugado** (`SPIN_ONLY`)
+
+En modo manual aparecen estas opciones adicionales:
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| **Omitir nivel de agua** | Marcada | Si está marcada no se llena agua: no hay llenado ni recarga por nivel, y se oculta el selector de Agua. Si se desmarca, la operación llena agua con la temperatura elegida. |
+| **Desaguar al finalizar** | Marcada | Si está marcada, al terminar **Solo Lavado** o **Solo Enjuague** se desagua. Si no, la lavadora se detiene con el agua dentro. Solo aparece en esos dos ciclos. |
+
+En cada página manual solo se muestra el tiempo de la operación elegida: Lavado (tiempo de lavado), Enjuague (tiempo de enjuague) o Centrifugado (tiempo de centrifugado). Con agua omitida no aparecen los tiempos de llenado.
+
+Al terminar el proceso manual, el buzzer emite **3 pitidos cortos** (sección 7.1). Los botones del panel no quedan bloqueados tras el aviso.
+
+En modo manual, el botón CICLO del panel recorre solo las tres operaciones manuales (Lavado → Enjuague → Centrifugado).
+
+> Nota: "Solo Enjuague" con el nivel de agua omitido no tiene agua que enjuagar; úsalo con la opción de llenado desmarcada.
+
 ---
 
 ## 4. Máquina de estados
@@ -436,6 +467,7 @@ El buzzer usa el canal **LEDC 0** del ESP32 (PWM por hardware, no bloqueante).
 | **Cancelar** | 1200 Hz × 160 ms | 1 pitido grave |
 | **Error** | 900 Hz×140 ms · silencio 50 ms · 700 Hz×140 ms · silencio 50 ms · 900 Hz×140 ms | 3 pitidos descendentes |
 | **Fin de ciclo** | 2200 Hz × 3 s · silencio 2 s — **10 repeticiones** (~50 s) | Alerta larga intermitente |
+| **Fin de ciclo manual** | 2200 Hz × 150 ms · silencio 150 ms — **3 repeticiones** | 3 pitidos cortos |
 
 > Los patrones son **no bloqueantes**: se ejecutan en segundo plano sin pausar el `loop()`.
 
@@ -595,7 +627,9 @@ Este dibujo no representa el cableado interno ni el tamaño exacto del panel, pe
 
 | Control | Función |
 |---|---|
-| **Selector Ciclo** | Desplegable con los 5 ciclos disponibles |
+| **Selector Ciclo** | Desplegable con los 5 ciclos disponibles (en `/manual` solo Lavado, Enjuague y Centrifugado) |
+| **Opciones manuales** | Solo en `/manual`: Omitir nivel de agua y Desaguar al finalizar (ver sección 3.4) |
+| **Pestañas Automática / Manual** | Cambian entre `/auto` y `/manual`, y guardan el tipo elegido |
 | **Selector Modo** | Desplegable con los 4 modos de lavado |
 | **Selector Agua** | Desplegable con Fría / Caliente / Ambas |
 | **Botón Iniciar** | Envía ciclo+modo+agua y arranca. Deshabilitado si no está en reposo |
@@ -777,15 +811,18 @@ Devuelve la configuración guardada: selecciones actuales y parámetros de todos
 
 ### 11.3 `POST /api/start`
 
-Inicia un ciclo. Acepta opcionalmente cycle, mode y water para cambiarlos antes de arrancar.
+Inicia un ciclo. Acepta opcionalmente cycle, mode, water y los campos del modo manual para cambiarlos antes de arrancar.
 
 **Parámetros (todos opcionales):**
 
 | Parámetro | Tipo | Descripción |
 |---|---|---|
-| `cycle` | int (0–4) | Ciclo a ejecutar |
+| `cycle` | int (0–4) | Ciclo a ejecutar. En modo manual solo 2, 3 o 4 (si no, se usa 2) |
 | `mode` | int (0–3) | Modo de lavado |
 | `water` | int (0–2) | Temperatura del agua |
+| `manual` | `1`/`0` | Tipo de lavadora: `1` manual, `0` automática |
+| `skipWater` | `1`/`0` | Solo manual: omitir llenado de agua |
+| `drainEnd` | `1`/`0` | Solo manual: desaguar al finalizar Solo Lavado |
 
 **Respuestas:**
 - `200 {"ok": true}` — ciclo iniciado
@@ -835,6 +872,9 @@ Solo disponible en IDLE.
 | `cycle` | int (0–4) | Ciclo a preseleccionar |
 | `mode` | int (0–3) | Modo de lavado a preseleccionar |
 | `water` | int (0–2) | Temperatura a preseleccionar |
+| `manual` | `1`/`0` | Tipo de lavadora a preseleccionar |
+| `skipWater` | `1`/`0` | Solo manual: omitir llenado de agua |
+| `drainEnd` | `1`/`0` | Solo manual: desaguar al finalizar |
 
 **Respuestas:**
 - `200 {"ok": true}` — guardado
@@ -945,15 +985,20 @@ El firmware usa la librería `Preferences` del ESP32 para guardar en flash **no 
 ```cpp
 struct PersistedConfig {
     uint32_t magic;    // 0x4C564A53 ("LVJS") — identifica datos válidos
-  uint16_t version;  // 3 — si cambia la estructura, invalida datos viejos
+    uint16_t version;  // 4 — si cambia la estructura, invalida datos viejos
     uint8_t  mode;
     uint8_t  cycle;
     uint8_t  water;
+    uint8_t  manual;     // 1 = lavadora manual
+    uint8_t  skipWater;  // 1 = omitir llenado (manual)
+    uint8_t  drainEnd;   // 1 = desaguar al finalizar (manual)
   char     wifiSsid[33];
   char     wifiPassword[64];
     WashParams params[4];  // parámetros de SOFT, NORMAL, STRONG, XSTRONG
 };
 ```
+
+Al subir de versión (v3→v4), las configuraciones guardadas anteriores se descartan y se cargan los valores por defecto.
 
 ### 12.2 Comportamiento al arrancar
 

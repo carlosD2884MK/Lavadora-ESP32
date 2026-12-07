@@ -35,6 +35,9 @@ WashingMachine washer;
 static CycleConfig selectedCycle = CycleConfig::FULL;
 static WashMode selectedMode = WashMode::NORMAL;
 static WaterFillMode selectedWater = WaterFillMode::BOTH;
+static bool selectedManual = false;
+static bool selectedSkipWater = true;
+static bool selectedDrainEnd = true;
 
 // -----------------------------------------------------------------------------
 // Pulsadores con debounce
@@ -81,6 +84,7 @@ static const BuzzerStep BUZZER_FINISH[] = {
     {2200, FINISH_ON_MS}, {0, FINISH_OFF_MS}, {2200, FINISH_ON_MS}, {0, FINISH_OFF_MS}
 };
 static const BuzzerStep BUZZER_ERROR[]   = {{900, 140}, {0, 50}, {700, 140}, {0, 50}, {900, 140}};
+static const BuzzerStep BUZZER_MANUAL_DONE[] = {{2200, 150}, {0, 150}, {2200, 150}, {0, 150}, {2200, 150}};
 
 static const BuzzerStep* buzzerPattern = nullptr;
 static size_t buzzerPatternLen = 0;
@@ -98,9 +102,25 @@ static Preferences prefs;
 static const char* PREF_NS = "lavadora";
 static const char* PREF_KEY = "cfg";
 static const uint32_t CONFIG_MAGIC = 0x4C564A53;  // LVJS
-static const uint16_t CONFIG_VERSION = 3;
+static const uint16_t CONFIG_VERSION = 5;
+static const uint16_t CONFIG_VERSION_V4 = 4;
 static const size_t WIFI_SSID_MAX_LEN = 32;
 static const size_t WIFI_PASSWORD_MAX_LEN = 63;
+
+// Formato anterior (v4, sin modo Manual): se migra al cargar para no perder datos
+struct PersistedConfigV4 {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t mode;
+    uint8_t cycle;
+    uint8_t water;
+    uint8_t manual;
+    uint8_t skipWater;
+    uint8_t drainEnd;
+    char wifiSsid[WIFI_SSID_MAX_LEN + 1];
+    char wifiPassword[WIFI_PASSWORD_MAX_LEN + 1];
+    WashParams params[4];
+};
 
 struct PersistedConfig {
     uint32_t magic;
@@ -108,10 +128,32 @@ struct PersistedConfig {
     uint8_t mode;
     uint8_t cycle;
     uint8_t water;
+    uint8_t manual;
+    uint8_t skipWater;
+    uint8_t drainEnd;
     char wifiSsid[WIFI_SSID_MAX_LEN + 1];
     char wifiPassword[WIFI_PASSWORD_MAX_LEN + 1];
     WashParams params[static_cast<uint8_t>(WashMode::MODE_COUNT)];
 };
+
+static PersistedConfig migrateConfigV4(const PersistedConfigV4& old) {
+    PersistedConfig cfg = {};
+    cfg.magic = CONFIG_MAGIC;
+    cfg.version = CONFIG_VERSION;
+    cfg.mode = old.mode;
+    cfg.cycle = old.cycle;
+    cfg.water = old.water;
+    cfg.manual = old.manual;
+    cfg.skipWater = old.skipWater;
+    cfg.drainEnd = old.drainEnd;
+    memcpy(cfg.wifiSsid, old.wifiSsid, sizeof(cfg.wifiSsid));
+    memcpy(cfg.wifiPassword, old.wifiPassword, sizeof(cfg.wifiPassword));
+    for (uint8_t i = 0; i < 4; i++) {
+        cfg.params[i] = old.params[i];
+    }
+    cfg.params[static_cast<uint8_t>(WashMode::MANUAL)] = DEFAULT_PARAMS[static_cast<uint8_t>(WashMode::MANUAL)];
+    return cfg;
+}
 
 // -----------------------------------------------------------------------------
 // WiFi + portal cautivo + web (Fase 4)
@@ -208,6 +250,49 @@ static bool parseWater(const String& value, WaterFillMode& out) {
     if (v < 0 || v >= static_cast<int>(WaterFillMode::WATER_COUNT)) return false;
     out = static_cast<WaterFillMode>(v);
     return true;
+}
+
+// Operaciones válidas en modo manual (una sola a la vez)
+static bool isManualCycle(CycleConfig c) {
+    return c == CycleConfig::WASH_ONLY || c == CycleConfig::RINSE_ONLY || c == CycleConfig::SPIN_ONLY;
+}
+
+// El modo Manual solo se usa en la pestaña manual; en automático nunca queda seleccionado
+static void syncModeWithManual() {
+    if (selectedManual) {
+        selectedMode = WashMode::MANUAL;
+    } else if (selectedMode == WashMode::MANUAL) {
+        selectedMode = WashMode::NORMAL;
+    }
+}
+
+static bool parseFlag(const String& value) {
+    return value == "1" || value == "true";
+}
+
+// Aplica los parámetros de modo manual enviados por la web
+static void applyManualParams(AsyncWebServerRequest* request) {
+    if (request->hasParam("manual", true)) {
+        selectedManual = parseFlag(request->getParam("manual", true)->value());
+    }
+    if (request->hasParam("skipWater", true)) {
+        selectedSkipWater = parseFlag(request->getParam("skipWater", true)->value());
+    }
+    if (request->hasParam("drainEnd", true)) {
+        selectedDrainEnd = parseFlag(request->getParam("drainEnd", true)->value());
+    }
+    if (selectedManual && !isManualCycle(selectedCycle)) {
+        selectedCycle = CycleConfig::WASH_ONLY;
+    }
+    syncModeWithManual();
+}
+
+// Aplica la configuración de la selección actual y arranca el ciclo
+static bool startWashing() {
+    if (selectedManual && !isManualCycle(selectedCycle)) return false;
+    washer.setWaterMode(selectedWater);
+    washer.setManualOptions(selectedManual, selectedManual && selectedSkipWater, selectedManual && selectedDrainEnd);
+    return washer.start(selectedCycle, selectedMode);
 }
 
 static void copyWifiValue(char* dest, size_t destSize, const String& value) {
@@ -458,6 +543,11 @@ void beepStart()  { playBuzzerPattern(BUZZER_START,  sizeof(BUZZER_START)  / siz
 void beepPause()  { playBuzzerPattern(BUZZER_PAUSE,  sizeof(BUZZER_PAUSE)  / sizeof(BUZZER_PAUSE[0])); }
 void beepStop()   { playBuzzerPattern(BUZZER_STOP,   sizeof(BUZZER_STOP)   / sizeof(BUZZER_STOP[0])); }
 void beepFinish() {
+    if (washer.manual()) {
+        // Manual: 3 pitidos cortos, sin alarma larga ni bloqueo de botones
+        playBuzzerPattern(BUZZER_MANUAL_DONE, sizeof(BUZZER_MANUAL_DONE) / sizeof(BUZZER_MANUAL_DONE[0]));
+        return;
+    }
     playBuzzerPattern(BUZZER_FINISH, sizeof(BUZZER_FINISH) / sizeof(BUZZER_FINISH[0]));
     finishAlertStart = millis();
     finishAlertUntil = finishAlertStart + (FINISH_REPEAT * (FINISH_ON_MS + FINISH_OFF_MS));
@@ -574,16 +664,25 @@ void onCicloPress() {
     if (waterComboActive) return;
     modePreviewUntil = 0;
     showModeView = false;
-    selectedCycle = static_cast<CycleConfig>(
-        (static_cast<uint8_t>(selectedCycle) + 1) % static_cast<uint8_t>(CycleConfig::CYCLE_COUNT));
+    if (selectedManual) {
+        // En manual solo se recorren las operaciones manuales
+        selectedCycle = (selectedCycle == CycleConfig::WASH_ONLY)   ? CycleConfig::RINSE_ONLY
+                      : (selectedCycle == CycleConfig::RINSE_ONLY)  ? CycleConfig::SPIN_ONLY
+                                                                    : CycleConfig::WASH_ONLY;
+    } else {
+        selectedCycle = static_cast<CycleConfig>(
+            (static_cast<uint8_t>(selectedCycle) + 1) % static_cast<uint8_t>(CycleConfig::CYCLE_COUNT));
+    }
     Serial.printf("Ciclo: %s\n", cycleLabel(selectedCycle));
 }
 
 void onModoPress() {
     if (washer.isRunning()) return;
     if (waterComboActive) return;
+    // En manual el modo es fijo (Manual); en automático se recorren solo los modos automáticos
+    if (selectedManual) return;
     selectedMode = static_cast<WashMode>(
-        (static_cast<uint8_t>(selectedMode) + 1) % static_cast<uint8_t>(WashMode::MODE_COUNT));
+        (static_cast<uint8_t>(selectedMode) + 1) % static_cast<uint8_t>(WashMode::MANUAL));
     showModeView = true;
     modePreviewUntil = millis() + MODE_PREVIEW_MS;
     Serial.printf("Modo: %s\n", modeLabel(selectedMode));
@@ -593,8 +692,11 @@ void onInicioPress() {
     stopFinishAlert();
     switch (washer.phase()) {
         case CyclePhase::IDLE:
-            washer.setWaterMode(selectedWater);
-            washer.start(selectedCycle, selectedMode);
+            if (!startWashing()) {
+                Serial.println("No se pudo iniciar: ciclo no valido para el modo seleccionado.");
+                beepError();
+                break;
+            }
             beepStart();
             Serial.printf("INICIANDO - %s / %s / Agua: %s\n",
                           cycleLabel(selectedCycle), modeLabel(selectedMode), waterFillLabel(selectedWater));
@@ -833,8 +935,7 @@ void handleSerial() {
     switch (c) {
         case 'g':
         case 'G':
-            washer.setWaterMode(selectedWater);
-            if (washer.start(selectedCycle, selectedMode)) {
+            if (startWashing()) {
                 beepStart();
                 Serial.printf("INICIANDO - %s / %s / Agua: %s\n",
                               cycleLabel(selectedCycle), modeLabel(selectedMode), waterFillLabel(selectedWater));
@@ -899,14 +1000,21 @@ void restoreDefaultModeParams() {
 
 void loadPersistentConfig() {
     PersistedConfig cfg = {};
+    PersistedConfigV4 legacy = {};
     prefs.begin(PREF_NS, true);
     size_t len = prefs.getBytesLength(PREF_KEY);
     if (len == sizeof(PersistedConfig)) {
         prefs.getBytes(PREF_KEY, &cfg, sizeof(PersistedConfig));
+    } else if (len == sizeof(PersistedConfigV4)) {
+        prefs.getBytes(PREF_KEY, &legacy, sizeof(PersistedConfigV4));
     }
     prefs.end();
 
-    if (len != sizeof(PersistedConfig) || cfg.magic != CONFIG_MAGIC || cfg.version != CONFIG_VERSION) {
+    bool migrated = false;
+    if (len == sizeof(PersistedConfigV4) && legacy.magic == CONFIG_MAGIC && legacy.version == CONFIG_VERSION_V4) {
+        cfg = migrateConfigV4(legacy);
+        migrated = true;
+    } else if (len != sizeof(PersistedConfig) || cfg.magic != CONFIG_MAGIC || cfg.version != CONFIG_VERSION) {
         Serial.println("Config NVS no valida, usando defaults.");
         savePersistentConfig();
         return;
@@ -921,6 +1029,13 @@ void loadPersistentConfig() {
     if (cfg.water < static_cast<uint8_t>(WaterFillMode::WATER_COUNT)) {
         selectedWater = static_cast<WaterFillMode>(cfg.water);
     }
+    selectedManual = cfg.manual != 0;
+    selectedSkipWater = cfg.skipWater != 0;
+    selectedDrainEnd = cfg.drainEnd != 0;
+    syncModeWithManual();
+    if (selectedManual && !isManualCycle(selectedCycle)) {
+        selectedCycle = CycleConfig::WASH_ONLY;
+    }
 
     for (uint8_t i = 0; i < static_cast<uint8_t>(WashMode::MODE_COUNT); i++) {
         washer.params[i] = cfg.params[i];
@@ -932,6 +1047,10 @@ void loadPersistentConfig() {
     copyWifiValue(apPassword, sizeof(apPassword), cfg.wifiPassword);
 
     Serial.println("Config cargada desde NVS.");
+    if (migrated) {
+        Serial.println("Config migrada a la version 5.");
+        savePersistentConfig();
+    }
 }
 
 void savePersistentConfig() {
@@ -941,6 +1060,9 @@ void savePersistentConfig() {
     cfg.mode = static_cast<uint8_t>(selectedMode);
     cfg.cycle = static_cast<uint8_t>(selectedCycle);
     cfg.water = static_cast<uint8_t>(selectedWater);
+    cfg.manual = selectedManual ? 1 : 0;
+    cfg.skipWater = selectedSkipWater ? 1 : 0;
+    cfg.drainEnd = selectedDrainEnd ? 1 : 0;
     copyWifiValue(cfg.wifiSsid, sizeof(cfg.wifiSsid), apSsid);
     copyWifiValue(cfg.wifiPassword, sizeof(cfg.wifiPassword), apPassword);
 
@@ -992,7 +1114,16 @@ void ensureAccessPointRunning() {
 }
 
 void setupWebServer() {
+    // "/" abre la página en modo manual por defecto
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->redirect("/manual");
+    });
+
+    // Misma plantilla; el script detecta el modo por la ruta
+    server.on("/auto", HTTP_GET, [](AsyncWebServerRequest* request) {
+        request->send(200, "text/html", htmlPage());
+    });
+    server.on("/manual", HTTP_GET, [](AsyncWebServerRequest* request) {
         request->send(200, "text/html", htmlPage());
     });
 
@@ -1018,8 +1149,9 @@ void setupWebServer() {
             if (parseWater(request->getParam("water", true)->value(), w)) selectedWater = w;
         }
         washer.setWaterMode(selectedWater);
+        applyManualParams(request);
 
-        bool ok = washer.start(selectedCycle, selectedMode);
+        bool ok = startWashing();
         if (ok) beepStart();
         request->send(ok ? 200 : 409, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
     });
@@ -1062,6 +1194,7 @@ void setupWebServer() {
         }
 
         washer.setWaterMode(selectedWater);
+        applyManualParams(request);
 
         savePersistentConfig();
         request->send(200, "application/json", "{\"ok\":true}");
@@ -1191,6 +1324,9 @@ String jsonStatus() {
     s += "\"selectedMode\":" + String(static_cast<uint8_t>(selectedMode)) + ",";
     s += "\"selectedCycle\":" + String(static_cast<uint8_t>(selectedCycle)) + ",";
     s += "\"selectedWater\":" + String(static_cast<uint8_t>(selectedWater)) + ",";
+    s += "\"manual\":" + String(selectedManual ? "true" : "false") + ",";
+    s += "\"skipWater\":" + String(selectedSkipWater ? "true" : "false") + ",";
+    s += "\"drainEnd\":" + String(selectedDrainEnd ? "true" : "false") + ",";
     s += "\"remainingMs\":" + String(washer.remaining()) + ",";
     s += "\"remainingPhaseMs\":" + String(washer.remainingCurrentPhaseMs()) + ",";
     s += "\"remainingTotalMs\":" + String(washer.remainingTotalMs()) + ",";
@@ -1220,6 +1356,9 @@ String jsonConfig() {
     s += "\"selectedMode\":" + String(static_cast<uint8_t>(selectedMode)) + ",";
     s += "\"selectedCycle\":" + String(static_cast<uint8_t>(selectedCycle)) + ",";
     s += "\"selectedWater\":" + String(static_cast<uint8_t>(selectedWater)) + ",";
+    s += "\"manual\":" + String(selectedManual ? "true" : "false") + ",";
+    s += "\"skipWater\":" + String(selectedSkipWater ? "true" : "false") + ",";
+    s += "\"drainEnd\":" + String(selectedDrainEnd ? "true" : "false") + ",";
     s += "\"wifi\":{";
     s += "\"ssid\":\"" + jsonEscape(apSsid) + "\",";
     s += "\"open\":" + String(apPassword[0] ? "false" : "true") + ",";
@@ -1339,6 +1478,10 @@ String htmlPage() {
         .toast.show { opacity: 1; transform: translateY(0); }
         .toast.ok { background: #1f8f53; }
         .toast.err { background: #b42828; }
+        .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+        .tab { flex: 1; text-align: center; padding: 10px; border-radius: 12px; border: 1px solid var(--line); background: #fff; color: var(--ink); text-decoration: none; font-weight: 700; }
+        .tab.active { background: var(--ok); border-color: var(--ok); color: #fff; }
+        .page-auto .manual-only { display: none !important; }
                 @media (max-width: 680px) { .row { grid-template-columns: 1fr; } .timers { grid-template-columns: 1fr; } .heroMeta { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -1346,6 +1489,10 @@ String htmlPage() {
 <div id="suavizanteMsg" style="display:none; background:#ffe7b0; color:#a05a00; font-weight:bold; padding:10px; margin:10px 0; border-radius:6px; text-align:center; font-size:1.1em;">¡Agrega el suavizante ahora!</div>
 <div id="rinseNumberMsg" style="display:none; background:#e0f7fa; color:#00796b; font-weight:bold; padding:8px; margin:8px 0; border-radius:6px; text-align:center; font-size:1em;"></div>
 <div class="wrap">
+    <nav class="tabs">
+    <a id="tabManual" class="tab" href="/manual">Manual</a>
+    <a id="tabAuto" class="tab" href="/auto">Automática</a>
+  </nav>
   <div class="hero">
                 <p id="currentPhase" class="phaseBig">Conectando...</p>
         <div class="timers">
@@ -1362,7 +1509,12 @@ String htmlPage() {
   <div class="grid">
     <section class="card">
       <h3>Control</h3>
-      <div class="row">
+      <div class="row manual-only" style="flex-direction:column; align-items:flex-start; gap:6px;">
+                <label><input type="checkbox" id="skipWater" checked onchange="onSkipWaterChange()"> Omitir nivel de agua</label>
+                <label id="drainEndLabel" style="display:none;"><input type="checkbox" id="drainEnd" checked onchange="onDrainEndChange()"> Desaguar al finalizar</label>
+            </div>
+            <div class="row" style="margin-top:8px;">
+
                 <div>
                     <label for="cycle">Ciclo</label>
                     <select id="cycle"></select>
@@ -1397,12 +1549,12 @@ String htmlPage() {
     <section class="card">
       <h3>Parametros por modo</h3>
       <div class="row">
-                <div><label>Lavado</label><input id="wtime" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
-                <div><label>Enjuague</label><input id="rtimeTotal" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
-                <div><label>Centrifugado</label><input id="spin" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
-                <div><label>Desagüe</label><input id="drain" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
-                <div><label>Tiempo estimado de llenado</label><input id="fillEst" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
-                <div><label>Tiempo maximo de llenado</label><input id="fill" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
+                <div data-f="wtime"><label>Lavado</label><input id="wtime" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
+                <div data-f="rtimeTotal"><label>Enjuague</label><input id="rtimeTotal" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
+                <div data-f="spin"><label>Centrifugado</label><input id="spin" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
+                <div data-f="drain"><label>Desagüe</label><input id="drain" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
+                <div data-f="fillEst"><label>Tiempo estimado de llenado</label><input id="fillEst" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
+                <div data-f="fill"><label>Tiempo maximo de llenado</label><input id="fill" type="text" pattern="[0-9]+:[0-5][0-9]" placeholder="mm:ss" /></div>
       </div>
             <p class="muted" style="margin-top:10px; font-size:.88rem; line-height:1.35;">
                 El tiempo "Tiempo restante total" define cuánto dura completo de la lavadora.<br>
@@ -1489,6 +1641,9 @@ function estimateSelectedTotalMs() {
     if (!p) return 0;
 
     const rinseHalf = Math.max(0, Math.floor((Number(p.rtimeTotal) || 0) / 2));
+    const manual = isManualUI();
+    const fill = manual && document.getElementById('skipWater').checked ? 0 : p.fill;
+    const drainAtEnd = !manual || document.getElementById('drainEnd').checked;
 
     switch (cycleId) {
         case 0:
@@ -1500,10 +1655,10 @@ function estimateSelectedTotalMs() {
             return p.drain + p.fill + rinseHalf +
                    p.drain + p.fill + rinseHalf +
                    p.drain + p.spin;
-        case 2: return p.fill + p.wtime + p.drain;
+        case 2: return fill + p.wtime + (drainAtEnd ? p.drain : 0);
         case 3:
-            return p.drain + p.fill + rinseHalf +
-                   p.drain + p.fill + rinseHalf;
+            return p.drain + fill + rinseHalf +
+                   p.drain + fill + rinseHalf;
         case 4: return p.drain + p.spin;
         default: return 0;
     }
@@ -1545,7 +1700,7 @@ function updateHero() {
     const totalToShow = statusData.canEdit ? estimateSelectedTotalMs() : statusData.remainingTotalMs;
     remainingTotal.textContent = formatDuration(totalToShow);
     remainingPhase.textContent = formatDuration(statusData.remainingPhaseMs);
-    waterLevelLine.textContent = statusData.waterFull ? 'Lleno' : 'Vacio';
+    waterLevelLine.textContent = statusData.manual && statusData.skipWater ? 'Omitido' : (statusData.waterFull ? 'Lleno' : 'Vacio');
     statusLine.textContent = formatStatusText();
 
     if (isError) {
@@ -1564,7 +1719,7 @@ function updateEditLock() {
     const lockMsg = canEdit ? '' : 'Proceso iniciado: para cambiar ciclo, modo, agua o tiempos debes cancelar.';
 
     const lockTargets = [
-        'cycle','mode','water','saveSelBtn','saveParamsBtn','resetParamsBtn',
+        'cycle','mode','water','skipWater','drainEnd','saveSelBtn','saveParamsBtn','resetParamsBtn',
         'wtime','rtime','rtimeTotal','spin','drain','fill','fillEst',
         'wifiSsid','wifiPassword','saveWifiBtn'
     ];
@@ -1662,6 +1817,116 @@ async function apiPost(url, data = {}) {
   return r.json();
 }
 
+const MANUAL_CYCLE_IDS = [2, 3, 4];
+const MANUAL_MODE_ID = 4;
+// La página /manual trabaja en modo manual; /auto y "/" (sin tipo) en automático
+const PAGE_MANUAL = location.pathname === '/manual';
+let pageSyncBusy = false;
+
+function isManualUI() {
+    return PAGE_MANUAL;
+}
+
+// En modo manual solo se ofrecen lavar, enjuagar o centrifugar por separado
+function populateCycles(currentId) {
+    if (!configData) return;
+    const cycleSel = document.getElementById('cycle');
+    const manual = isManualUI();
+    const list = configData.cycles.filter(c => !manual || MANUAL_CYCLE_IDS.includes(c.id));
+    cycleSel.innerHTML = '';
+    list.forEach(c => {
+        const o = document.createElement('option');
+        o.value = c.id;
+        o.textContent = c.label;
+        cycleSel.appendChild(o);
+    });
+    const valid = list.some(c => c.id === currentId);
+    cycleSel.value = String(valid ? currentId : list[0].id);
+}
+
+// En /manual el modo es siempre Manual; en /auto se ofrecen solo los modos automáticos
+function populateModes(currentId) {
+    if (!configData) return;
+    const modeSel = document.getElementById('mode');
+    const manual = isManualUI();
+    const list = configData.modes.filter(m => (m.id === MANUAL_MODE_ID) === manual);
+    modeSel.innerHTML = '';
+    list.forEach(m => {
+        const o = document.createElement('option');
+        o.value = m.id;
+        o.textContent = m.label;
+        modeSel.appendChild(o);
+    });
+    const valid = list.some(m => m.id === currentId);
+    modeSel.value = String(valid ? currentId : list[0].id);
+}
+
+// Muestra solo los campos del modo manual elegido (lavar, enjuagar o centrifugar)
+function applyManualUI() {
+    const manual = isManualUI();
+    document.body.classList.toggle('page-manual', manual);
+    document.body.classList.toggle('page-auto', !manual);
+    document.getElementById('tabAuto').classList.toggle('active', !manual);
+    document.getElementById('tabManual').classList.toggle('active', manual);
+
+    const cycle = parseInt(document.getElementById('cycle').value, 10);
+    const skip = document.getElementById('skipWater').checked;
+    const drainEnd = document.getElementById('drainEnd').checked;
+    const waterCycle = cycle === 2 || cycle === 3;
+    const hideWater = manual && (!waterCycle || skip);
+
+    document.getElementById('skipWater').parentElement.style.display = manual && waterCycle ? '' : 'none';
+    document.getElementById('drainEndLabel').style.display = manual && waterCycle ? '' : 'none';
+    document.getElementById('water').parentElement.style.display = hideWater ? 'none' : '';
+    document.getElementById('waterSuggestion').style.display = hideWater ? 'none' : '';
+
+    const shown = new Set();
+    if (!manual) {
+        document.querySelectorAll('[data-f]').forEach(el => { el.style.display = ''; });
+        return;
+    }
+    if (cycle === 2) shown.add('wtime');
+    if (cycle === 3) shown.add('rtimeTotal');
+    if (cycle === 4) shown.add('spin');
+    if (waterCycle && drainEnd) shown.add('drain');
+    if (waterCycle && !skip) { shown.add('fill'); shown.add('fillEst'); }
+    document.querySelectorAll('[data-f]').forEach(el => {
+        el.style.display = shown.has(el.dataset.f) ? '' : 'none';
+    });
+}
+
+function syncManualUI(manual, skipWater, drainEnd) {
+    document.getElementById('skipWater').checked = skipWater !== false;
+    document.getElementById('drainEnd').checked = drainEnd !== false;
+    applyManualUI();
+}
+
+function onCycleChange() {
+    applyManualUI();
+    onSelectionChanged();
+}
+
+function onSkipWaterChange() {
+    applyManualUI();
+    onSelectionChanged();
+}
+
+function onDrainEndChange() {
+    applyManualUI();
+    onSelectionChanged();
+}
+
+function selectionParams() {
+    return {
+        cycle: document.getElementById('cycle').value,
+        mode: document.getElementById('mode').value,
+        water: document.getElementById('water').value,
+        manual: PAGE_MANUAL ? '1' : '0',
+        skipWater: document.getElementById('skipWater').checked ? '1' : '0',
+        drainEnd: document.getElementById('drainEnd').checked ? '1' : '0'
+    };
+}
+
 function loadSelectors() {
   const cycleSel = document.getElementById('cycle');
   const modeSel = document.getElementById('mode');
@@ -1670,24 +1935,12 @@ function loadSelectors() {
     const wifiPassword = document.getElementById('wifiPassword');
     const wifiState = document.getElementById('wifiState');
 
-    cycleSel.innerHTML = '';
-    configData.cycles.forEach(c => {
-        const o = document.createElement('option');
-        o.value = c.id;
-        o.textContent = c.label;
-        cycleSel.appendChild(o);
-    });
+    document.getElementById('skipWater').checked = configData.skipWater !== false;
+    document.getElementById('drainEnd').checked = configData.drainEnd !== false;
+    populateCycles(configData.selectedCycle);
 
     modeSel.innerHTML = '';
-    configData.modes.forEach(m => {
-        const o = document.createElement('option');
-        o.value = m.id;
-        o.textContent = m.label;
-        modeSel.appendChild(o);
-    });
-
-    cycleSel.value = configData.selectedCycle;
-    modeSel.value = configData.selectedMode;
+    populateModes(configData.selectedMode);
     updateWaterSuggestion();
 
     waterSel.innerHTML = '';
@@ -1698,6 +1951,7 @@ function loadSelectors() {
         waterSel.appendChild(o);
     });
     waterSel.value = configData.selectedWater;
+    applyManualUI();
 
     if (configData.wifi) {
         wifiSsid.value = configData.wifi.ssid || '';
@@ -1727,6 +1981,9 @@ function configChanged(prev, next) {
     if (prev.selectedMode !== next.selectedMode) return true;
     if (prev.selectedCycle !== next.selectedCycle) return true;
     if (prev.selectedWater !== next.selectedWater) return true;
+    if (!!prev.manual !== !!next.manual) return true;
+    if (!!prev.skipWater !== !!next.skipWater) return true;
+    if (!!prev.drainEnd !== !!next.drainEnd) return true;
     if ((prev.wifi?.ssid || '') !== (next.wifi?.ssid || '')) return true;
     if (!!prev.wifi?.open !== !!next.wifi?.open) return true;
     if (prev.modes.length !== next.modes.length) return true;
@@ -1757,6 +2014,7 @@ function applyConfigToUI(previousConfig, nextConfig) {
         return;
     }
 
+    syncManualUI(nextConfig.manual, nextConfig.skipWater, nextConfig.drainEnd, nextConfig.selectedCycle);
     if (cycleSel && String(cycleSel.value) !== String(nextConfig.selectedCycle)) {
         cycleSel.value = String(nextConfig.selectedCycle);
     }
@@ -1807,6 +2065,7 @@ function syncLocalSelections() {
     if (cycleSel && String(cycleSel.value) !== String(statusData.selectedCycle)) {
         cycleSel.value = String(statusData.selectedCycle);
     }
+    syncManualUI(statusData.manual, statusData.skipWater, statusData.drainEnd);
 
     let modeChanged = false;
     if (modeSel && String(modeSel.value) !== String(statusData.selectedMode)) {
@@ -1827,6 +2086,7 @@ async function refresh() {
         updateStartButton();
         updateEditLock();
         syncLocalSelections();
+        ensurePageType();
         // Mostrar mensaje de suavizante si corresponde
         const suavizanteMsg = document.getElementById('suavizanteMsg');
         if (statusData.suavizante) {
@@ -1846,6 +2106,21 @@ async function refresh() {
     //         rinseNumberMsg.innerText = '';
     //     }
     // }
+}
+
+// Recuerda el tipo elegido por página: al abrir /manual o /auto guarda ese tipo en el equipo
+async function ensurePageType() {
+    if (!statusData || !statusData.canEdit || pageSyncBusy) return;
+    if (!!statusData.manual === PAGE_MANUAL) return;
+    pageSyncBusy = true;
+    try {
+        await apiPost('/api/select', { manual: PAGE_MANUAL ? '1' : '0' });
+        await refreshConfig();
+    } catch (e) {
+        console.warn('No se pudo guardar el tipo de lavadora', e);
+    } finally {
+        pageSyncBusy = false;
+    }
 }
 
 async function refreshConfig() {
@@ -1868,11 +2143,7 @@ async function startCycle() {
     if (startBtn && startBtn.disabled) return;
 
   try {
-    await apiPost('/api/start', {
-      cycle: document.getElementById('cycle').value,
-            mode: document.getElementById('mode').value,
-            water: document.getElementById('water').value
-    });
+    await apiPost('/api/start', selectionParams());
     await refresh();
     } catch (e) { alert('No se pudo iniciar: ' + mapApiError(e)); }
 }
@@ -1898,11 +2169,7 @@ async function saveSelection() {
         return;
     }
   try {
-    await apiPost('/api/select', {
-      cycle: document.getElementById('cycle').value,
-            mode: document.getElementById('mode').value,
-            water: document.getElementById('water').value
-    });
+    await apiPost('/api/select', selectionParams());
         hasLocalChanges = false;
         await refreshConfig();
         showToast('Seleccion guardada');
@@ -1988,7 +2255,7 @@ document.getElementById('mode').addEventListener('change', () => {
     fillModeParams();
     onSelectionChanged();
 });
-document.getElementById('cycle').addEventListener('change', onSelectionChanged);
+document.getElementById('cycle').addEventListener('change', onCycleChange);
 document.getElementById('water').addEventListener('change', onSelectionChanged);
 document.getElementById('wifiSsid').addEventListener('input', onSelectionChanged);
 document.getElementById('wifiPassword').addEventListener('input', onSelectionChanged);
@@ -1998,8 +2265,10 @@ paramFieldIds.forEach(id => {
 
 (async () => {
   try {
+    applyManualUI();
     await refreshConfig();
     await refresh();
+    applyManualUI();
     setInterval(refresh, 1500);
         setInterval(refreshConfig, 5000);
   } catch (e) {
